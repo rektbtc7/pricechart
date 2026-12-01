@@ -187,7 +187,6 @@
       .legend { gap: 10px; }
     }
 
-    /* Responsive text and layout fixes */
     @media (max-width: 760px) {
       body { padding: 18px 14px 16px; }
       header { flex-wrap: wrap; align-items: flex-start; }
@@ -414,7 +413,7 @@
     .sort((a, b) => a.time - b.time);
   }
 
-  const COINPAPRIKA_ID = "btcb2-bitcoin-blake2b";
+  const COINPAPRIKA_ID = "xbt-bitcoin-classic";
   const COINPAPRIKA_BASE = "https://api.coinpaprika.com/v1";
 
   async function loadCoinPaprikaHistory() {
