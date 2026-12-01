@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -230,17 +231,17 @@
         <span id="liveLabel">CONNECTING</span>
       </div>
       <div class="live-price" id="livePrice">—</div>
-      <div class="live-unit">BTCB2 / USDC · NEOXA</div>
+      <div class="live-unit">BTCB2 / USD · COINPAPRIKA</div>
     </div>
   </header>
 
   <section class="chart-frame">
-    <canvas id="chart" width="1500" height="860" aria-label="Weekly price chart from Yahoo Finance and Neoxa"></canvas>
+    <canvas id="chart" width="1500" height="860" aria-label="Weekly price chart from Yahoo Finance and CoinPaprika"></canvas>
   </section>
 
   <div class="legend">
     <span><i class="swatch"></i> YAHOO FINANCE · BTC/USD</span>
-    <span><i class="swatch"></i> NEOXA EXCHANGE · BTCB2/USDC</span>
+    <span><i class="swatch"></i> COINPAPRIKA · BTCB2/USD</span>
     <span><i class="marker"></i> 30 AUG 2026 · PROOF OF WORK CHANGE (BLAKE2b)</span>
   </div>
 
@@ -280,12 +281,11 @@
   </section>
 
   <footer>
-    <div>Yahoo weekly closes through 29 Aug · Neoxa weekly closes calculated from daily candles · Current week updates with live trades.</div>
+    <div>Yahoo weekly closes through 29 Aug · CoinPaprika daily prices grouped into weekly closes · Ticker refreshes every 5 minutes.</div>
     <div id="status">Loading market data…</div>
   </footer>
 </main>
 
-<script src="https://cdn.socket.io/4.8.1/socket.io.min.js"></script>
 <script defer src="/_vercel/insights/script.js"></script>
 <script>
 (() => {
@@ -302,11 +302,10 @@
   const liveDot = document.getElementById("liveDot");
 
   let yahooWeeks = [];
-  let neoxaWeeks = [];
+  let btcb2Weeks = [];
   let livePrice = null;
-  let lastTradeAt = null;
-  let socket = null;
-  let refreshTimer = null;
+  let historyRefreshTimer = null;
+  let tickerRefreshTimer = null;
 
   const money = (n, digits = 0) =>
     Number(n).toLocaleString("en-US", {
@@ -322,12 +321,12 @@
     return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
   }
 
-  function makeWeeklyFromDaily(candles) {
+  function makeWeeklyFromDaily(history) {
     const byWeek = new Map();
 
-    for (const candle of candles || []) {
-      const time = Number(candle.time) * 1000;
-      const close = Number(candle.close);
+    for (const item of history || []) {
+      const time = new Date(item.timestamp).getTime();
+      const close = Number(item.price);
 
       if (!Number.isFinite(time) || !Number.isFinite(close) || close <= 0) continue;
 
@@ -349,19 +348,20 @@
   }
 
   async function fetchJsonWithProxy(url, alwaysProxy = false) {
-    const proxyUrl = "https://proxy.cors.dev/" + url;
-
     if (!alwaysProxy) {
-      try {
-        const direct = await fetch(url, {
-          cache: "no-store",
-          credentials: "omit"
-        });
+      const response = await fetch(url, {
+        cache: "no-store",
+        credentials: "omit"
+      });
 
-        if (direct.ok) return await direct.json();
-      } catch (_) {}
+      if (!response.ok) {
+        throw new Error("Market data request failed: " + response.status);
+      }
+
+      return await response.json();
     }
 
+    const proxyUrl = "https://proxy.cors.dev/" + url;
     const response = await fetch(proxyUrl, {
       cache: "no-store",
       credentials: "omit"
@@ -414,62 +414,72 @@
     .sort((a, b) => a.time - b.time);
   }
 
-  async function loadNeoxa() {
-    const neoxaUrl =
-      "https://neoxa.exchange/api/exchange/candles/BTCB2_USDC?interval=1d";
+  const COINPAPRIKA_ID = "btcb2-bitcoin-blake2b";
+  const COINPAPRIKA_BASE = "https://api.coinpaprika.com/v1";
 
-    const data = await fetchJsonWithProxy(neoxaUrl);
+  async function loadCoinPaprikaHistory() {
+    const tomorrow = new Date();
+    tomorrow.setUTCHours(0, 0, 0, 0);
+    tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
 
-    if (!data.success || !Array.isArray(data.candles)) {
-      throw new Error("Neoxa returned an unexpected candle response.");
+    const historyUrl =
+      COINPAPRIKA_BASE + "/tickers/" + COINPAPRIKA_ID + "/historical"
+      + "?start=2026-08-30"
+      + "&end=" + encodeURIComponent(tomorrow.toISOString().slice(0, 10))
+      + "&interval=1d&quote=usd";
+
+    const history = await fetchJsonWithProxy(historyUrl);
+
+    if (!Array.isArray(history)) {
+      throw new Error("CoinPaprika returned an unexpected historical price response.");
     }
 
-    neoxaWeeks = makeWeeklyFromDaily(data.candles)
+    btcb2Weeks = makeWeeklyFromDaily(history)
       .filter(point =>
         point.time >= TRANSITION &&
         point.time <= Date.now() + 86400000
       );
-
-    const latest = neoxaWeeks[neoxaWeeks.length - 1];
-
-    if (latest && livePrice === null) {
-      setLivePrice(latest.close, false);
-    }
   }
 
-  function setLivePrice(price, fromTrade) {
-    const n = Number(price);
+  async function refreshCoinPaprikaTicker() {
+    const tickerUrl = COINPAPRIKA_BASE + "/tickers/" + COINPAPRIKA_ID;
+    const ticker = await fetchJsonWithProxy(tickerUrl);
+    const price = ticker && ticker.quotes && ticker.quotes.USD
+      ? Number(ticker.quotes.USD.price)
+      : NaN;
 
+    if (!Number.isFinite(price) || price <= 0) {
+      throw new Error("CoinPaprika ticker did not contain a valid USD price.");
+    }
+
+    setLivePrice(price);
+  }
+
+  function setLivePrice(price) {
+    const n = Number(price);
     if (!Number.isFinite(n) || n <= 0) return;
 
     livePrice = n;
-
-    if (fromTrade) lastTradeAt = Date.now();
-
     livePriceEl.textContent = "$" + money(n, 2);
-
-    liveLabelEl.textContent = fromTrade ? "LIVE" : "LATEST CLOSE";
-
-    liveDot.style.background = fromTrade ? "#18864b" : "#999";
+    liveLabelEl.textContent = "COINPAPRIKA";
+    liveDot.style.background = "#18864b";
 
     const currentWeek = weekEndUTC(Date.now());
-
-    const index = neoxaWeeks.findIndex(p => p.week === currentWeek);
+    const index = btcb2Weeks.findIndex(point => point.week === currentWeek);
 
     if (index >= 0) {
-      neoxaWeeks[index] = {
-        ...neoxaWeeks[index],
+      btcb2Weeks[index] = {
+        ...btcb2Weeks[index],
         close: n,
         time: Date.now()
       };
-    } else if (Date.now() >= TRANSITION) {
-      neoxaWeeks.push({
+    } else if (Date.now() >= TRANSITION && Date.now() <= END) {
+      btcb2Weeks.push({
         time: Date.now(),
         week: currentWeek,
         close: n
       });
-
-      neoxaWeeks.sort((a, b) => a.time - b.time);
+      btcb2Weeks.sort((a, b) => a.time - b.time);
     }
 
     draw();
@@ -610,10 +620,10 @@
     );
 
     drawPanel(
-      neoxaWeeks,
+      btcb2Weeks,
       lower,
-      "NEOXA EXCHANGE  |  WEEKLY CLOSE FROM DAILY CANDLES",
-      "BTCB2 / USDC",
+      "COINPAPRIKA  |  WEEKLY PRICE HISTORY",
+      "BTCB2 / USD",
       "#1976c9",
       0
     );
@@ -662,113 +672,49 @@
     }
   }
 
-  function connectLive() {
-    if (typeof window.io !== "function") {
-      liveLabelEl.textContent = "REST DATA";
-      liveDot.style.background = "#999";
-      return;
-    }
-
-    socket = window.io("https://neoxa.exchange/exchange", {
-      transports: ["websocket", "polling"],
-      reconnection: true,
-      reconnectionDelay: 1500
-    });
-
-    socket.on("connect", () => {
-      socket.emit("subscribe", { pair: "BTCB2_USDC" });
-
-      liveLabelEl.textContent = "CONNECTED";
-      liveDot.style.background = "#18864b";
-    });
-
-    socket.on("exchange:trade", trade => {
-      if (!trade || (trade.pair && trade.pair !== "BTCB2_USDC")) return;
-
-      const price =
-        trade.price ??
-        trade.rate ??
-        trade.close ??
-        trade.quotePrice;
-
-      if (price !== undefined) setLivePrice(price, true);
-    });
-
-    socket.on("exchange:trades", data => {
-      const trades = data && Array.isArray(data.trades)
-        ? data.trades
-        : [];
-
-      if (trades.length) {
-        const newest = trades[0];
-
-        const price =
-          newest.price ??
-          newest.rate ??
-          newest.close ??
-          newest.quotePrice;
-
-        if (price !== undefined && livePrice === null) {
-          setLivePrice(price, true);
-        }
-      }
-    });
-
-    socket.on("disconnect", () => {
-      liveLabelEl.textContent = "RECONNECTING";
-      liveDot.style.background = "#c58a28";
-    });
-
-    socket.on("connect_error", () => {
-      liveLabelEl.textContent = "RECONNECTING";
-      liveDot.style.background = "#c58a28";
-    });
-  }
-
-  async function refresh() {
+  async function refreshTicker() {
     try {
-      await loadNeoxa();
-
+      await refreshCoinPaprikaTicker();
       statusEl.textContent =
-        "Neoxa candles refreshed · " +
+        "CoinPaprika ticker updated · " +
         new Date().toLocaleTimeString();
-
-      if (livePrice === null && neoxaWeeks.length) {
-        setLivePrice(
-          neoxaWeeks[neoxaWeeks.length - 1].close,
-          false
-        );
-      }
-
-      draw();
     } catch (error) {
       statusEl.textContent =
-        "Neoxa update unavailable · " + error.message;
+        "CoinPaprika ticker unavailable · " + error.message;
     }
   }
 
   async function init() {
-    try {
-      await Promise.all([
-        loadYahoo(),
-        loadNeoxa()
-      ]);
+    const results = await Promise.allSettled([
+      loadYahoo(),
+      loadCoinPaprikaHistory(),
+      refreshCoinPaprikaTicker()
+    ]);
 
-      statusEl.textContent =
-        "Yahoo + Neoxa data loaded · " +
-        new Date().toLocaleTimeString();
-
-      draw();
-    } catch (error) {
-      statusEl.textContent =
-        "Data loading error · " + error.message;
-
-      draw();
+    const failures = [];
+    if (results[0].status === "rejected") failures.push("Yahoo BTC/USD");
+    if (results[1].status === "rejected") failures.push("CoinPaprika history");
+    if (results[2].status === "rejected") {
+      failures.push("CoinPaprika current price");
+      liveLabelEl.textContent = "PRICE UNAVAILABLE";
+      liveDot.style.background = "#999";
     }
 
-    connectLive();
+    statusEl.textContent = failures.length
+      ? "Data unavailable: " + failures.join(", ")
+      : "Yahoo + CoinPaprika data loaded · " + new Date().toLocaleTimeString();
 
-    refreshTimer = window.setInterval(refresh, 60000);
+    draw();
+
+    tickerRefreshTimer = window.setInterval(refreshTicker, 300000);
+    historyRefreshTimer = window.setInterval(async () => {
+      try {
+        await loadCoinPaprikaHistory();
+        draw();
+      } catch (error) {
+        statusEl.textContent = "CoinPaprika history refresh failed · " + error.message;
+      }
+    }, 21600000);
   }
 
   window.addEventListener("resize", draw);
